@@ -1,12 +1,358 @@
 import tkinter as tk
-from tkinter import simpledialog
+from tkinter import messagebox, scrolledtext, simpledialog
+import json
+import queue
 import random
+import socket
+import threading
+
+
+CHAT_PORT = 1112
+SIZE_SPEC = 5
+
+
+class ChatClientPanel(tk.Frame):
+    def __init__(self, root):
+        super().__init__(root, bg="#1f2933", padx=12, pady=12)
+        self.root = root
+        self.socket = None
+        self.listener = None
+        self.running = False
+        self.logged_in = False
+        self.chatting = False
+        self.name = ""
+        self.peer = ""
+        self.incoming = queue.Queue()
+
+        self.create_widgets()
+        self.poll_incoming()
+
+    def create_widgets(self):
+        tk.Label(self, text="Game Chat", font=("Helvetica", 16, "bold"),
+                 bg="#1f2933", fg="#f7fafc").grid(row=0, column=0, columnspan=3, sticky="w")
+
+        tk.Label(self, text="Name", bg="#1f2933", fg="#cbd5e0").grid(row=1, column=0, sticky="w", pady=(10, 2))
+        self.name_entry = tk.Entry(self, width=14)
+        self.name_entry.grid(row=2, column=0, sticky="ew", padx=(0, 6))
+
+        tk.Label(self, text="Server", bg="#1f2933", fg="#cbd5e0").grid(row=1, column=1, sticky="w", pady=(10, 2))
+        self.host_entry = tk.Entry(self, width=16)
+        self.host_entry.insert(0, socket.gethostbyname(socket.gethostname()))
+        self.host_entry.grid(row=2, column=1, sticky="ew", padx=(0, 6))
+
+        self.login_button = tk.Button(self, text="Login", command=self.toggle_login,
+                                      bg="#2f855a", fg="white", font=("Helvetica", 10, "bold"))
+        self.login_button.grid(row=2, column=2, sticky="ew")
+
+        self.status_label = tk.Label(self, text="Offline", anchor="w", bg="#1f2933", fg="#f6ad55")
+        self.status_label.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(6, 8))
+
+        tk.Label(self, text="Peer", bg="#1f2933", fg="#cbd5e0").grid(row=4, column=0, sticky="w")
+        self.peer_entry = tk.Entry(self)
+        self.peer_entry.grid(row=5, column=0, columnspan=2, sticky="ew", padx=(0, 6))
+
+        self.connect_peer_button = tk.Button(self, text="Connect Peer", command=self.connect_peer,
+                                             bg="#3182ce", fg="white")
+        self.connect_peer_button.grid(row=5, column=2, sticky="ew")
+
+        self.messages = scrolledtext.ScrolledText(self, width=45, height=20, wrap="word",
+                                                  bg="#111827", fg="#e5e7eb", insertbackground="white",
+                                                  state="disabled", font=("Consolas", 10))
+        self.messages.grid(row=6, column=0, columnspan=3, sticky="nsew", pady=(10, 8))
+        self.messages.tag_config("system", foreground="#fbbf24")
+        self.messages.tag_config("me", foreground="#93c5fd")
+        self.messages.tag_config("peer", foreground="#86efac")
+        self.messages.tag_config("error", foreground="#fca5a5")
+
+        self.input_entry = tk.Entry(self, font=("Helvetica", 11))
+        self.input_entry.grid(row=7, column=0, columnspan=2, sticky="ew", padx=(0, 6))
+        self.input_entry.bind("<Return>", lambda event: self.send_message())
+
+        self.send_button = tk.Button(self, text="Send", command=self.send_message,
+                                     bg="#4a5568", fg="white", font=("Helvetica", 10, "bold"))
+        self.send_button.grid(row=7, column=2, sticky="ew")
+
+        self.time_button = tk.Button(self, text="Time", command=lambda: self.request_server_action({"action": "time"}))
+        self.time_button.grid(row=8, column=0, sticky="ew", pady=(8, 0), padx=(0, 4))
+
+        self.who_button = tk.Button(self, text="Who", command=lambda: self.request_server_action({"action": "list"}))
+        self.who_button.grid(row=8, column=1, sticky="ew", pady=(8, 0), padx=4)
+
+        self.poem_button = tk.Button(self, text="Poem", command=self.request_poem)
+        self.poem_button.grid(row=8, column=2, sticky="ew", pady=(8, 0), padx=(4, 0))
+
+        self.search_button = tk.Button(self, text="Search Logs", command=self.request_search)
+        self.search_button.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(6, 0), padx=(0, 6))
+
+        self.disconnect_button = tk.Button(self, text="Leave Chat", command=self.leave_chat,
+                                           bg="#744210", fg="white")
+        self.disconnect_button.grid(row=9, column=2, sticky="ew", pady=(6, 0))
+
+        for col in range(3):
+            self.grid_columnconfigure(col, weight=1)
+        self.grid_rowconfigure(6, weight=1)
+
+        self.add_message("System", "Start chat_server.py, enter a name, then log in.", "system")
+
+    def toggle_login(self):
+        if self.logged_in or self.running:
+            self.close()
+            self.add_message("System", "Disconnected from chat server.", "system")
+            return
+        self.login()
+
+    def login(self):
+        name = self.name_entry.get().strip()
+        host = self.host_entry.get().strip()
+        if not name or not host:
+            messagebox.showwarning("Chat Login", "Enter both a name and a server address.")
+            return
+
+        try:
+            self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.socket.settimeout(4)
+            self.socket.connect((host, CHAT_PORT))
+            self.socket.settimeout(None)
+        except OSError as exc:
+            self.close_socket()
+            self.add_message("Error", f"Could not connect to {host}:{CHAT_PORT} ({exc})", "error")
+            return
+
+        self.name = name
+        self.running = True
+        self.listener = threading.Thread(target=self.recv_loop, daemon=True)
+        self.listener.start()
+        self.send_json({"action": "login", "name": name})
+        self.status_label.config(text="Logging in...", fg="#f6ad55")
+
+    def recv_loop(self):
+        while self.running:
+            try:
+                raw = self.recv_raw()
+                if not raw:
+                    break
+                self.incoming.put(("message", raw))
+            except socket.timeout:
+                continue
+            except OSError as exc:
+                if self.running:
+                    self.incoming.put(("error", str(exc)))
+                break
+        if self.running:
+            self.incoming.put(("closed", "Connection closed by server."))
+
+    def recv_raw(self):
+        size_text = self.recv_exact(SIZE_SPEC)
+        if not size_text:
+            return ""
+        return self.recv_exact(int(size_text))
+
+    def recv_exact(self, size):
+        chunks = []
+        received = 0
+        while received < size and self.running:
+            chunk = self.socket.recv(size - received)
+            if not chunk:
+                return ""
+            chunks.append(chunk.decode())
+            received += len(chunk)
+        return "".join(chunks)
+
+    def send_json(self, payload):
+        if not self.socket:
+            return False
+        try:
+            msg = json.dumps(payload)
+            packet = (("0" * SIZE_SPEC + str(len(msg)))[-SIZE_SPEC:] + msg).encode()
+            self.socket.sendall(packet)
+            return True
+        except OSError as exc:
+            self.add_message("Error", f"Send failed: {exc}", "error")
+            self.close_socket()
+            self.set_logged_out()
+            return False
+
+    def poll_incoming(self):
+        while not self.incoming.empty():
+            kind, payload = self.incoming.get()
+            if kind == "message":
+                self.handle_server_message(payload)
+            elif kind == "error":
+                self.add_message("Error", payload, "error")
+            elif kind == "closed":
+                self.add_message("System", payload, "system")
+                self.close_socket()
+                self.set_logged_out()
+        self.root.after(100, self.poll_incoming)
+
+    def handle_server_message(self, raw):
+        try:
+            msg = json.loads(raw)
+        except json.JSONDecodeError:
+            self.add_message("Server", raw, "system")
+            return
+
+        action = msg.get("action")
+        if action == "login":
+            if msg.get("status") == "ok":
+                self.logged_in = True
+                self.name_entry.config(state="disabled")
+                self.host_entry.config(state="disabled")
+                self.login_button.config(text="Logout", bg="#9b2c2c")
+                self.status_label.config(text=f"Logged in as {self.name}", fg="#9ae6b4")
+                self.add_message("System", f"Welcome, {self.name}. Use Who, Time, Poem, Search, or connect to a peer.", "system")
+            elif msg.get("status") == "duplicate":
+                self.add_message("Error", "That username is already logged in. Try another name.", "error")
+                self.close()
+        elif action == "connect":
+            self.handle_connect_response(msg)
+        elif action == "exchange":
+            sender = msg.get("from", "[Peer]").strip()
+            self.add_message(sender, msg.get("message", ""), "peer")
+        elif action == "disconnect":
+            self.chatting = False
+            self.peer = ""
+            self.status_label.config(text=f"Logged in as {self.name}", fg="#9ae6b4")
+            self.add_message("System", msg.get("msg", "You left the chat."), "system")
+        elif action == "list":
+            self.add_message("Who", msg.get("results", ""), "system")
+        elif action == "time":
+            self.add_message("Time", msg.get("results", ""), "system")
+        elif action == "poem":
+            self.add_message("Poem", msg.get("results", ""), "system")
+        elif action == "search":
+            self.add_message("Search", msg.get("results", ""), "system")
+
+    def handle_connect_response(self, msg):
+        status = msg.get("status")
+        if status == "success":
+            self.chatting = True
+            self.peer = self.peer_entry.get().strip()
+            self.status_label.config(text=f"Chatting with {self.peer}", fg="#90cdf4")
+            self.add_message("System", f"Connected with {self.peer}. Chat away.", "system")
+        elif status == "request":
+            self.chatting = True
+            self.peer = msg.get("from", "")
+            self.peer_entry.delete(0, tk.END)
+            self.peer_entry.insert(0, self.peer)
+            self.status_label.config(text=f"Chatting with {self.peer}", fg="#90cdf4")
+            self.add_message("System", f"{self.peer} connected with you. Chat away.", "system")
+        elif status == "self":
+            self.add_message("System", "You cannot connect to yourself.", "system")
+        elif status == "no-user":
+            self.add_message("System", "That user is not online.", "system")
+        else:
+            self.add_message("System", "Connection unsuccessful.", "system")
+
+    def connect_peer(self):
+        peer = self.peer_entry.get().strip()
+        if not self.ensure_logged_in() or not peer:
+            return
+        self.send_json({"action": "connect", "target": peer})
+
+    def send_message(self):
+        text = self.input_entry.get().strip()
+        if not text:
+            return
+        self.input_entry.delete(0, tk.END)
+
+        if not self.ensure_logged_in():
+            return
+
+        if not self.chatting:
+            if text.startswith("c "):
+                self.peer_entry.delete(0, tk.END)
+                self.peer_entry.insert(0, text[2:].strip())
+                self.connect_peer()
+            elif text == "time":
+                self.request_server_action({"action": "time"})
+            elif text == "who":
+                self.request_server_action({"action": "list"})
+            elif text.startswith("?"):
+                self.request_server_action({"action": "search", "target": text[1:].strip()})
+            elif text.startswith("p") and text[1:].strip().isdigit():
+                self.request_server_action({"action": "poem", "target": text[1:].strip()})
+            else:
+                self.add_message("System", "Connect to a peer before sending chat messages.", "system")
+            return
+
+        self.add_message("Me", text, "me")
+        self.send_json({"action": "exchange", "from": f"[{self.name}]", "message": text})
+        if text.lower() == "bye":
+            self.leave_chat()
+
+    def request_server_action(self, payload):
+        if self.ensure_logged_in():
+            self.send_json(payload)
+
+    def request_poem(self):
+        if not self.ensure_logged_in():
+            return
+        poem_number = simpledialog.askstring("Poem", "Enter a sonnet number:")
+        if poem_number and poem_number.strip().isdigit():
+            self.send_json({"action": "poem", "target": poem_number.strip()})
+
+    def request_search(self):
+        if not self.ensure_logged_in():
+            return
+        term = simpledialog.askstring("Search Logs", "Enter a search term:")
+        if term:
+            self.send_json({"action": "search", "target": term.strip()})
+
+    def leave_chat(self):
+        if self.logged_in and self.chatting:
+            self.send_json({"action": "disconnect"})
+            self.chatting = False
+            self.peer = ""
+            self.status_label.config(text=f"Logged in as {self.name}", fg="#9ae6b4")
+            self.add_message("System", "You left the current chat.", "system")
+
+    def ensure_logged_in(self):
+        if not self.logged_in:
+            self.add_message("System", "Log in to the chat server first.", "system")
+            return False
+        return True
+
+    def add_message(self, sender, text, tag):
+        self.messages.config(state="normal")
+        self.messages.insert(tk.END, f"{sender}: {text}\n\n", tag)
+        self.messages.see(tk.END)
+        self.messages.config(state="disabled")
+
+    def set_logged_out(self):
+        self.logged_in = False
+        self.chatting = False
+        self.peer = ""
+        self.status_label.config(text="Offline", fg="#f6ad55")
+        self.login_button.config(text="Login", bg="#2f855a")
+        self.name_entry.config(state="normal")
+        self.host_entry.config(state="normal")
+
+    def close_socket(self):
+        self.running = False
+        if self.socket:
+            try:
+                self.socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                self.socket.close()
+            except OSError:
+                pass
+            self.socket = None
+
+    def close(self):
+        if self.logged_in and self.chatting:
+            self.send_json({"action": "disconnect"})
+        self.close_socket()
+        self.set_logged_out()
 
 class TicTacToe:
     def __init__(self, root):
         self.root = root
         self.root.title("Tic Tac Toe - InternPe Project")
         self.root.configure(bg="#222222")
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.game_mode = tk.StringVar(value="Two Players")
         self.difficulty = "Easy"
@@ -60,7 +406,7 @@ class TicTacToe:
         self.restart_button.grid(row=6, column=0, pady=15)
 
         self.close_button = tk.Button(self.root, text="🚪 Close Game", font=("Helvetica", 12),
-                                      bg="#999999", fg="white", command=self.root.destroy)
+                                      bg="#999999", fg="white", command=self.on_close)
         self.close_button.grid(row=6, column=1, pady=15)
 
         self.reset_score_button = tk.Button(self.root, text="🔄 Reset Score", font=("Helvetica", 12),
@@ -77,6 +423,11 @@ class TicTacToe:
         self.banner_label = tk.Label(self.banner_frame, text="", font=("Helvetica", 20, "bold"),
                                      bg="#333333", fg="white", justify="center")
         self.banner_label.pack(expand=True)
+
+        self.chat_panel = ChatClientPanel(self.root)
+        self.chat_panel.grid(row=0, column=3, rowspan=9, sticky="nsew", padx=(16, 10), pady=10)
+        self.root.grid_columnconfigure(3, weight=1)
+        self.root.grid_rowconfigure(6, weight=1)
 
     def on_mode_change(self, value):
         if value == "Single Player":
@@ -282,6 +633,11 @@ class TicTacToe:
         self.timer_label.config(
             text=f"⏳ {self.player_names[self.current_player]}'s Turn - {self.remaining_time}s left"
         )
+
+    def on_close(self):
+        if hasattr(self, "chat_panel"):
+            self.chat_panel.close()
+        self.root.destroy()
 
 if __name__ == "__main__":
     root = tk.Tk()
